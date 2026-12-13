@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+api/node_modules/
+spike/node_modules/
+contracts/node_modules/
+
+# Hardhat artifacts
+contracts/artifacts/
+contracts/cache/
+contracts/typechain-types/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Build outputs
+dist/
+frontend/dist/
+api/dist/
+*.tsbuildinfo
+.vercel/
+
+# Spike artifacts (real proofs contain user/account data)
+spike/pnl-attestation.json
+spike/*.json
+!spike/package.json
+!spike/tsconfig.json
+
+# Logs & OS
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
