@@ -1,0 +1,29 @@
+{
+  "recipient": "0x1529CFA271435e91C0043550D60Cc7b9Ea578F2c",
+  "request": {
+    "url": "https://www.binance.com/bapi/accounts/v1/private/account/get-user-base-info",
+    "header": "",
+    "method": "GET",
+    "body": ""
+  },
+  "reponseResolve": [
+    {
+      "keyName": "userId",
+      "parseType": "",
+      "parsePath": "$.data.userId"
+    }
+  ],
+  "data": "{\"SHA256($.data.userId)\":\"9e2d061607680d55e0563cacecf5233e1a260c43d24bd9d6088e942a599ad34f\"}",
+  "attConditions": "[{\"op\":\"SHA256\",\"field\":\"$.data.userId\",\"reveal_id\":\"userId\"}]",
+  "timestamp": 1797106207813,
+  "additionParams": "{\"algorithmType\":\"proxytls\"}",
+  "attestors": [
+    {
+      "attestorAddr": "0x5ed3176045f68617b0958a61ac1868875c98c14d",
+      "url": "https://primuslabs.xyz"
+    }
+  ],
+  "signatures": [
+    "0xb328be3d66f192278f44aa86c42e13f0c52174ea2fdac58bb5d7fa8264c6f950156480106f6e498c30d13158991f8a168728d9e414ded021bd8be0e86292fdd71b"
+  ]
+}
