@@ -1,29 +1,31 @@
 import { parseAbiItem, type Address, type Hex, type PublicClient } from 'viem';
 import type { TierValue } from '../contracts/registry';
 
-const TRADER_VERIFIED_EVENT = parseAbiItem(
-  'event TraderVerified(address indexed trader, bytes32 indexed exchangeId, uint8 tier, bytes32 indexed accountHash, uint64 expiresAt)'
+const TRADER_VERIFIED_V2_EVENT = parseAbiItem(
+  'event TraderVerifiedV2(address indexed trader, bytes32 indexed exchangeId, uint8 tier, bytes32 indexed accountHash, bool kycPassed, string kycLevel, uint64 expiresAt)'
 );
 
 const DEFAULT_CHUNK_SIZE = 25_000n;
 const MIN_CHUNK_SIZE = 2_000n;
 
-export interface LeaderboardEntry {
+export interface LeaderboardEntryV2 {
   trader: Address;
   exchangeId: Hex;
   tier: TierValue;
   accountHash: Hex;
+  kycPassed: boolean;
+  kycLevel: string;
   verifiedAtSec: number;
   expiresAtSec: number;
   blockNumber: bigint;
   txHash: Hex;
 }
 
-export async function fetchLeaderboardEntries(params: {
+export async function fetchLeaderboardEntriesV2(params: {
   publicClient: PublicClient;
   registryAddress: Address;
   startBlock: bigint;
-}): Promise<LeaderboardEntry[]> {
+}): Promise<LeaderboardEntryV2[]> {
   const { publicClient, registryAddress, startBlock } = params;
   const latestBlock = await publicClient.getBlockNumber();
   if (latestBlock < startBlock) return [];
@@ -34,6 +36,8 @@ export async function fetchLeaderboardEntries(params: {
       exchangeId?: Hex;
       tier?: number;
       accountHash?: Hex;
+      kycPassed?: boolean;
+      kycLevel?: string;
       expiresAt?: bigint;
     };
     blockNumber: bigint | null;
@@ -49,7 +53,7 @@ export async function fetchLeaderboardEntries(params: {
     try {
       const chunkLogs = await publicClient.getLogs({
         address: registryAddress,
-        event: TRADER_VERIFIED_EVENT,
+        event: TRADER_VERIFIED_V2_EVENT,
         fromBlock: cursor,
         toBlock: end,
       });
@@ -65,7 +69,7 @@ export async function fetchLeaderboardEntries(params: {
     }
   }
 
-  // Keep only the latest TraderVerified event per trader wallet.
+  // Keep only the latest TraderVerifiedV2 event per trader wallet.
   const latestByTrader = new Map<
     string,
     {
@@ -73,6 +77,8 @@ export async function fetchLeaderboardEntries(params: {
       exchangeId: Hex;
       tier: TierValue;
       accountHash: Hex;
+      kycPassed: boolean;
+      kycLevel: string;
       expiresAtSec: number;
       blockNumber: bigint;
       logIndex: number;
@@ -85,12 +91,16 @@ export async function fetchLeaderboardEntries(params: {
     const exchangeId = log.args.exchangeId;
     const tierRaw = log.args.tier;
     const accountHash = log.args.accountHash;
+    const kycPassed = log.args.kycPassed;
+    const kycLevel = log.args.kycLevel;
     const expiresAt = log.args.expiresAt;
     if (
       !trader ||
       !exchangeId ||
       tierRaw === undefined ||
       !accountHash ||
+      kycPassed === undefined ||
+      kycLevel === undefined ||
       expiresAt === undefined ||
       log.blockNumber === null ||
       !log.transactionHash
@@ -111,6 +121,8 @@ export async function fetchLeaderboardEntries(params: {
         exchangeId,
         tier: tierRaw as TierValue,
         accountHash,
+        kycPassed,
+        kycLevel,
         expiresAtSec: Number(expiresAt),
         blockNumber: log.blockNumber,
         logIndex: logIdx,
@@ -120,10 +132,9 @@ export async function fetchLeaderboardEntries(params: {
   }
 
   const deduped = Array.from(latestByTrader.values());
-
-  // Resolve block timestamps for each unique latest block and record duration (30d default if needed).
   const uniqueBlocks = Array.from(new Set(deduped.map((item) => item.blockNumber)));
   const blockTimestamps = new Map<bigint, number>();
+
   await Promise.all(
     uniqueBlocks.map(async (bn) => {
       const blk = await publicClient.getBlock({ blockNumber: bn });
@@ -137,6 +148,8 @@ export async function fetchLeaderboardEntries(params: {
       exchangeId: item.exchangeId,
       tier: item.tier,
       accountHash: item.accountHash,
+      kycPassed: item.kycPassed,
+      kycLevel: item.kycLevel,
       verifiedAtSec: blockTimestamps.get(item.blockNumber) ?? item.expiresAtSec,
       expiresAtSec: item.expiresAtSec,
       blockNumber: item.blockNumber,

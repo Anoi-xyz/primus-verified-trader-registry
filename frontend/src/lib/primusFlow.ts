@@ -2,6 +2,9 @@ import { PrimusZKTLS } from '@primuslabs/zktls-js-sdk';
 import type { PrimusRawAttestation } from '../contracts/registry';
 
 export type AlgorithmMode = 'proxytls' | 'mpctls';
+type AttConditions = Parameters<
+  ReturnType<PrimusZKTLS['generateRequestParams']>['setAttConditions']
+>[0];
 
 const INIT_TIMEOUT_MS = 15_000;
 const SIGN_TIMEOUT_MS = 15_000;
@@ -67,22 +70,22 @@ async function ensurePrimusInitialized(
   return sdk;
 }
 
-async function captureSingleProof(params: {
+async function captureProof(params: {
   sdk: PrimusZKTLS;
   templateId: string;
   userAddress: string;
   algoMode: AlgorithmMode;
-  sha256Field?: string;
+  attConditions?: AttConditions;
   stepLabel: string;
   onStatus: (detail: string) => void;
 }): Promise<PrimusRawAttestation> {
-  const { sdk, templateId, userAddress, algoMode, sha256Field, stepLabel, onStatus } = params;
+  const { sdk, templateId, userAddress, algoMode, attConditions, stepLabel, onStatus } = params;
 
   onStatus(`${stepLabel}: Signing request with backend...`);
   const request = sdk.generateRequestParams(templateId, userAddress);
   request.setAttMode({ algorithmType: algoMode, resultType: 'plain' });
-  if (sha256Field) {
-    request.setAttConditions([[{ field: sha256Field, op: 'SHA256' }]]);
+  if (attConditions) {
+    request.setAttConditions(attConditions);
   }
 
   const signResult = await signRequestParams(request.toJsonString(), stepLabel);
@@ -102,43 +105,109 @@ async function captureSingleProof(params: {
   return attestation;
 }
 
-export async function generatePairedBinanceProofs(params: {
+function buildKycConditions(): AttConditions {
+  return [
+    [
+      { field: 'userId', op: 'SHA256' },
+      { field: 'kycStatus', op: 'REVEAL_STRING' },
+      { field: 'passKycLevel', op: 'REVEAL_STRING' },
+    ],
+  ];
+}
+
+export async function generateV2TierAndKycProofs(params: {
   sdkRef: { current: PrimusZKTLS | null };
   appId: string;
   pnlTemplateId: string;
-  ownershipTemplateId: string;
+  kycTemplateId: string;
   userAddress: string;
   algoMode: AlgorithmMode;
-  onStep: (step: 'pnl' | 'ownership', detail: string) => void;
+  tierLabel: string;
+  thresholdValue: string;
+  onFirstProofTimestamp: (timestampMs: number) => void;
+  onStep: (step: 'pnl' | 'kyc', detail: string) => void;
 }): Promise<{
-  pnlAttestation: PrimusRawAttestation;
-  ownershipAttestation: PrimusRawAttestation;
+  thresholdAttestation: PrimusRawAttestation;
+  kycAttestation: PrimusRawAttestation;
+  firstProofTimestampMs: number;
 }> {
-  const { sdkRef, appId, pnlTemplateId, ownershipTemplateId, userAddress, algoMode, onStep } =
-    params;
+  const {
+    sdkRef,
+    appId,
+    pnlTemplateId,
+    kycTemplateId,
+    userAddress,
+    algoMode,
+    tierLabel,
+    thresholdValue,
+    onFirstProofTimestamp,
+    onStep,
+  } = params;
 
-  onStep('pnl', '1/3 PnL proof: Initializing Primus SDK...');
+  onStep('pnl', `1/3 ${tierLabel} threshold proof: Initializing Primus SDK...`);
   const sdk = await ensurePrimusInitialized(sdkRef, appId);
 
-  const pnlAttestation = await captureSingleProof({
+  const thresholdAttestation = await captureProof({
     sdk,
     templateId: pnlTemplateId,
     userAddress,
     algoMode,
-    stepLabel: '1/3 PnL proof',
+    attConditions: [[{ field: 'spotPnlRate', op: '>', value: thresholdValue }]],
+    stepLabel: `1/3 ${tierLabel} threshold proof`,
     onStatus: (detail) => onStep('pnl', detail),
   });
 
-  onStep('ownership', '2/3 Ownership proof: Generating SHA256 account proof...');
-  const ownershipAttestation = await captureSingleProof({
+  const firstProofTimestampMs =
+    Number(thresholdAttestation.timestamp) > 0
+      ? Number(thresholdAttestation.timestamp)
+      : Date.now();
+  onFirstProofTimestamp(firstProofTimestampMs);
+
+  onStep('kyc', '2/3 Binance KYC proof: Requesting hashed userId + KYC status...');
+  const kycAttestation = await captureProof({
     sdk,
-    templateId: ownershipTemplateId,
+    templateId: kycTemplateId,
     userAddress,
     algoMode,
-    sha256Field: 'userId',
-    stepLabel: '2/3 Ownership proof',
-    onStatus: (detail) => onStep('ownership', detail),
+    attConditions: buildKycConditions(),
+    stepLabel: '2/3 Binance KYC proof',
+    onStatus: (detail) => onStep('kyc', detail),
   });
 
-  return { pnlAttestation, ownershipAttestation };
+  return { thresholdAttestation, kycAttestation, firstProofTimestampMs };
+}
+
+export async function generateV2KycOnlyProof(params: {
+  sdkRef: { current: PrimusZKTLS | null };
+  appId: string;
+  kycTemplateId: string;
+  userAddress: string;
+  algoMode: AlgorithmMode;
+  onFirstProofTimestamp: (timestampMs: number) => void;
+  onStep: (detail: string) => void;
+}): Promise<{
+  kycAttestation: PrimusRawAttestation;
+  firstProofTimestampMs: number;
+}> {
+  const { sdkRef, appId, kycTemplateId, userAddress, algoMode, onFirstProofTimestamp, onStep } =
+    params;
+
+  onStep('1/2 Binance KYC proof: Initializing Primus SDK...');
+  const sdk = await ensurePrimusInitialized(sdkRef, appId);
+
+  const kycAttestation = await captureProof({
+    sdk,
+    templateId: kycTemplateId,
+    userAddress,
+    algoMode,
+    attConditions: buildKycConditions(),
+    stepLabel: '1/2 Binance KYC proof',
+    onStatus: onStep,
+  });
+
+  const firstProofTimestampMs =
+    Number(kycAttestation.timestamp) > 0 ? Number(kycAttestation.timestamp) : Date.now();
+  onFirstProofTimestamp(firstProofTimestampMs);
+
+  return { kycAttestation, firstProofTimestampMs };
 }

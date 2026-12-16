@@ -1,0 +1,39 @@
+{
+  "recipient": "0x1529CFA271435e91C0043550D60Cc7b9Ea578F2c",
+  "request": {
+    "url": "https://www.binance.com/bapi/kyc/v2/private/certificate/user-kyc/current-kyc-status",
+    "header": "",
+    "method": "POST",
+    "body": "{}"
+  },
+  "reponseResolve": [
+    {
+      "keyName": "kycStatus",
+      "parseType": "",
+      "parsePath": "$.data.kycStatus"
+    },
+    {
+      "keyName": "userId",
+      "parseType": "",
+      "parsePath": "$.data.userId"
+    },
+    {
+      "keyName": "passKycLevel",
+      "parseType": "",
+      "parsePath": "$.data.passKycLevel"
+    }
+  ],
+  "data": "{\"kycStatus\":\"1\",\"passKycLevel\":\"INTERMEDIATE\",\"SHA256($.data.userId)\":\"9e2d061607680d55e0563cacecf5233e1a260c43d24bd9d6088e942a599ad34f\"}",
+  "attConditions": "[{\"op\":\"REVEAL_STRING\",\"field\":\"$.data.kycStatus\",\"reveal_id\":\"kycStatus\"},{\"op\":\"SHA256\",\"field\":\"$.data.userId\",\"reveal_id\":\"userId\"},{\"op\":\"REVEAL_STRING\",\"field\":\"$.data.passKycLevel\",\"reveal_id\":\"passKycLevel\"}]",
+  "timestamp": 1797283720925,
+  "additionParams": "{\"algorithmType\":\"proxytls\"}",
+  "attestors": [
+    {
+      "attestorAddr": "0x5ed3176045f68617b0958a61ac1868875c98c14d",
+      "url": "https://primuslabs.xyz"
+    }
+  ],
+  "signatures": [
+    "0xfc5227dd31a20a7db2f5424c5825465fbab96de6d8fe3f2f3878a12bb67239bb0a1875c848087cbc8a02b06253d448f33439615e4945501fc086e7c3e5cb25451b"
+  ]
+}

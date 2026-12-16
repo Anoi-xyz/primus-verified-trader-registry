@@ -11,29 +11,42 @@ import {
 } from 'wagmi';
 import { appConfig, SEPOLIA_CHAIN_ID, SEPOLIA_EXPLORER_BASE } from './config';
 import {
+  DEFAULT_V2_THRESHOLDS,
   EXCHANGE_BINANCE,
   exchangeName,
-  formatRegistryError,
+  formatRegistryV2Error,
+  formatThresholdPct,
+  isCustomDemoThresholds,
+  isPrimusConditionNotMetError,
   shortAddress,
   Tier,
   TIER_META,
   toContractAttestation,
-  traderRegistryAbi,
+  traderRegistryV2Abi,
+  type TierThresholdsView,
   type TierValue,
-} from './contracts/registry';
-import { fetchLeaderboardEntries, type LeaderboardEntry } from './lib/leaderboard';
-import { generatePairedBinanceProofs, type AlgorithmMode } from './lib/primusFlow';
+} from './contracts/registryV2';
+import { fetchLeaderboardEntriesV2, type LeaderboardEntryV2 } from './lib/leaderboard';
+import {
+  generateV2KycOnlyProof,
+  generateV2TierAndKycProofs,
+  type AlgorithmMode,
+} from './lib/primusFlow';
 
-type FlowStepKey = 'idle' | 'pnl' | 'ownership' | 'submitting' | 'done' | 'error';
+type TargetChoice = 'gold' | 'silver' | 'bronze' | 'kyc-only';
+type FlowStepKey = 'idle' | 'pnl' | 'kyc' | 'submitting' | 'done' | 'error';
 
-interface TraderRecordView {
+interface TraderRecordV2View {
   tier: TierValue;
+  kycPassed: boolean;
   exchangeId: Hex;
   accountHash: Hex;
   verifiedAtSec: number;
   expiresAtSec: number;
+  kycLevel: string;
 }
 
+const MAX_ELAPSED_BEFORE_SUBMIT_MS = 12 * 60 * 1000;
 const SIMULATE_TIMEOUT_MS = 20_000;
 const WALLET_SIGN_TIMEOUT_MS = 120_000;
 const RECEIPT_TIMEOUT_MS = 120_000;
@@ -78,17 +91,38 @@ function formatCountdown(expiresAtSec: number, nowSec: number): string {
   return `${days}d ${String(hours).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
 }
 
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+}
+
+function targetToTier(target: TargetChoice): TierValue {
+  if (target === 'gold') return Tier.Gold;
+  if (target === 'silver') return Tier.Silver;
+  if (target === 'bronze') return Tier.Bronze;
+  return Tier.None;
+}
+
+function nextTargetDown(target: TargetChoice): TargetChoice | null {
+  if (target === 'gold') return 'silver';
+  if (target === 'silver') return 'bronze';
+  if (target === 'bronze') return 'kyc-only';
+  return null;
+}
+
 function getStepState(
   current: FlowStepKey,
-  failedAt: 'pnl' | 'ownership' | 'submitting' | null,
-  target: 'pnl' | 'ownership' | 'submitting'
+  failedAt: 'pnl' | 'kyc' | 'submitting' | null,
+  target: 'pnl' | 'kyc' | 'submitting'
 ): 'idle' | 'active' | 'done' | 'error' {
   if (current === 'error' && failedAt === target) return 'error';
   if (current === 'done') return 'done';
 
-  const order = { pnl: 1, ownership: 2, submitting: 3 };
+  const order = { pnl: 1, kyc: 2, submitting: 3 };
   const activeRank =
-    current === 'pnl' ? 1 : current === 'ownership' ? 2 : current === 'submitting' ? 3 : 0;
+    current === 'pnl' ? 1 : current === 'kyc' ? 2 : current === 'submitting' ? 3 : 0;
   const failedRank = failedAt ? order[failedAt] : 0;
   const effectiveRank = current === 'error' ? failedRank : activeRank;
 
@@ -108,36 +142,59 @@ export default function App() {
 
   const primusRef = useRef<PrimusZKTLS | null>(null);
 
+  const [selectedTarget, setSelectedTarget] = useState<TargetChoice>('bronze');
   const [algoMode, setAlgoMode] = useState<AlgorithmMode>('proxytls');
+  const [kycConsent, setKycConsent] = useState<boolean>(false);
+
+  const [thresholds, setThresholds] = useState<TierThresholdsView>(DEFAULT_V2_THRESHOLDS);
+  const [thresholdsLoaded, setThresholdsLoaded] = useState<boolean>(false);
+
   const [flowStep, setFlowStep] = useState<FlowStepKey>('idle');
-  const [failedStep, setFailedStep] = useState<'pnl' | 'ownership' | 'submitting' | null>(null);
+  const [failedStep, setFailedStep] = useState<'pnl' | 'kyc' | 'submitting' | null>(null);
   const [flowStatus, setFlowStatus] = useState<string>('');
   const [flowError, setFlowError] = useState<string>('');
+  const [fallbackOffer, setFallbackOffer] = useState<TargetChoice | null>(null);
+  const [firstProofMs, setFirstProofMs] = useState<number | null>(null);
   const [lastTxHash, setLastTxHash] = useState<Hex | null>(null);
   const [isRunning, setIsRunning] = useState<boolean>(false);
 
-  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
-  const [myRecord, setMyRecord] = useState<TraderRecordView | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [myRecord, setMyRecord] = useState<TraderRecordV2View | null>(null);
   const [myBadgeBalance, setMyBadgeBalance] = useState<bigint>(0n);
   const [isLoadingStatus, setIsLoadingStatus] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string>('');
 
-  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntryV2[]>([]);
   const [isLoadingBoard, setIsLoadingBoard] = useState<boolean>(false);
   const [boardError, setBoardError] = useState<string>('');
   const [hideExpired, setHideExpired] = useState<boolean>(false);
 
-  // Live 1-second clock for expiry countdown and expired leaderboard status.
   useEffect(() => {
     const id = window.setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
+      setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(id);
   }, []);
 
-  const registryAddress = appConfig.registryAddress;
+  const nowSec = Math.floor(nowMs / 1000);
+  const registryAddress = appConfig.registryAddressV2;
   const wrongNetwork = isConnected && chainId !== SEPOLIA_CHAIN_ID;
   const injectedConnector = connectors[0];
+
+  const loadThresholds = useCallback(async () => {
+    if (!sepoliaClient || !registryAddress) return;
+    try {
+      const [bronze, silver, gold] = (await sepoliaClient.readContract({
+        address: registryAddress,
+        abi: traderRegistryV2Abi,
+        functionName: 'getTierThresholds',
+      })) as [string, string, string];
+      setThresholds({ bronze, silver, gold });
+      setThresholdsLoaded(true);
+    } catch {
+      setThresholdsLoaded(false);
+    }
+  }, [sepoliaClient, registryAddress]);
 
   const loadMyStatus = useCallback(async () => {
     if (!sepoliaClient || !registryAddress || !address) {
@@ -152,20 +209,22 @@ export default function App() {
       const [rawRecord, badgeBalance] = await Promise.all([
         sepoliaClient.readContract({
           address: registryAddress,
-          abi: traderRegistryAbi,
-          functionName: 'getRecord',
+          abi: traderRegistryV2Abi,
+          functionName: 'getRecordV2',
           args: [address],
         }) as Promise<{
           tier: number;
+          kycPassed: boolean;
           exchangeId: Hex;
           accountHash: Hex;
           verifiedAt: bigint;
           expiresAt: bigint;
           proofTimestamp: bigint;
+          kycLevel: string;
         }>,
         sepoliaClient.readContract({
           address: registryAddress,
-          abi: traderRegistryAbi,
+          abi: traderRegistryV2Abi,
           functionName: 'balanceOf',
           args: [address],
         }) as Promise<bigint>,
@@ -176,15 +235,17 @@ export default function App() {
       } else {
         setMyRecord({
           tier: rawRecord.tier as TierValue,
+          kycPassed: rawRecord.kycPassed,
           exchangeId: rawRecord.exchangeId,
           accountHash: rawRecord.accountHash,
           verifiedAtSec: Number(rawRecord.verifiedAt),
           expiresAtSec: Number(rawRecord.expiresAt),
+          kycLevel: rawRecord.kycLevel,
         });
       }
       setMyBadgeBalance(badgeBalance);
     } catch (err) {
-      setStatusError(`Could not read your status from Sepolia: ${formatRegistryError(err)}`);
+      setStatusError(`Could not read V2 status from Sepolia: ${formatRegistryV2Error(err)}`);
     } finally {
       setIsLoadingStatus(false);
     }
@@ -195,26 +256,29 @@ export default function App() {
     setIsLoadingBoard(true);
     setBoardError('');
     try {
-      const entries = await fetchLeaderboardEntries({
+      const entries = await fetchLeaderboardEntriesV2({
         publicClient: sepoliaClient,
         registryAddress,
-        startBlock: appConfig.registryStartBlock,
+        startBlock: appConfig.registryV2StartBlock,
       });
       setLeaderboard(entries);
     } catch (err) {
-      setBoardError(`Failed to load Sepolia events: ${formatRegistryError(err)}`);
+      setBoardError(`Failed to load Sepolia events: ${formatRegistryV2Error(err)}`);
     } finally {
       setIsLoadingBoard(false);
     }
   }, [sepoliaClient, registryAddress]);
 
   useEffect(() => {
+    void loadThresholds();
+    void loadLeaderboard();
+  }, [loadThresholds, loadLeaderboard]);
+
+  useEffect(() => {
     void loadMyStatus();
   }, [loadMyStatus]);
 
-  useEffect(() => {
-    void loadLeaderboard();
-  }, [loadLeaderboard]);
+  const demoThresholdsActive = thresholdsLoaded && isCustomDemoThresholds(thresholds);
 
   const effectiveMyTier: TierValue = useMemo(() => {
     if (!myRecord) return Tier.None;
@@ -236,10 +300,39 @@ export default function App() {
     return hideExpired ? sorted.filter((entry) => nowSec < entry.expiresAtSec) : sorted;
   }, [leaderboard, hideExpired, nowSec]);
 
-  async function handleVerifyBinancePnL() {
+  function getThresholdForTarget(target: TargetChoice): string {
+    if (target === 'gold') return thresholds.gold;
+    if (target === 'silver') return thresholds.silver;
+    return thresholds.bronze;
+  }
+
+  function describeTarget(target: TargetChoice): string {
+    if (target === 'gold') return `Gold (> ${formatThresholdPct(thresholds.gold)})`;
+    if (target === 'silver') return `Silver (> ${formatThresholdPct(thresholds.silver)})`;
+    if (target === 'bronze') return `Bronze (> ${formatThresholdPct(thresholds.bronze)})`;
+    return 'KYC only (Tier None)';
+  }
+
+  function assertWithinTimeGuard(startMs: number): void {
+    const elapsedMs = Date.now() - startMs;
+    if (elapsedMs > MAX_ELAPSED_BEFORE_SUBMIT_MS) {
+      throw new Error(
+        `More than 12 minutes (${formatElapsed(elapsedMs)}) passed since your first proof was created. Proofs go stale on-chain at 15 minutes — please start again.`
+      );
+    }
+  }
+
+  async function handleStartVerification(overrideTarget?: TargetChoice) {
+    const target = overrideTarget ?? selectedTarget;
+    if (overrideTarget) {
+      setSelectedTarget(overrideTarget);
+    }
+
     setFlowError('');
+    setFallbackOffer(null);
     setLastTxHash(null);
     setFailedStep(null);
+    setFirstProofMs(null);
 
     if (!isConnected || !address) {
       setFlowError('Connect your wallet first.');
@@ -249,14 +342,22 @@ export default function App() {
       setFlowError('Switch your wallet network to Ethereum Sepolia first.');
       return;
     }
-    if (!registryAddress) {
-      setFlowError('VITE_REGISTRY_ADDRESS is missing or invalid in environment configuration.');
+    if (!kycConsent) {
+      setFlowError(
+        'Please tick the confirmation box acknowledging that your KYC level and Binance account hash will be published on Sepolia.'
+      );
       return;
     }
-    if (!appConfig.primusAppId || !appConfig.pnlTemplateId || !appConfig.ownershipTemplateId) {
-      setFlowError(
-        'Missing VITE_PRIMUS_APP_ID, VITE_TEMPLATE_PNL, or VITE_TEMPLATE_OWNERSHIP in environment.'
-      );
+    if (!registryAddress) {
+      setFlowError('VITE_REGISTRY_ADDRESS_V2 is missing or invalid in environment configuration.');
+      return;
+    }
+    if (!appConfig.primusAppId || !appConfig.kycBinanceTemplateId) {
+      setFlowError('Missing VITE_PRIMUS_APP_ID or VITE_TEMPLATE_KYC_BINANCE in environment.');
+      return;
+    }
+    if (target !== 'kyc-only' && !appConfig.pnlTemplateId) {
+      setFlowError('Missing VITE_TEMPLATE_PNL in environment.');
       return;
     }
     if (!sepoliaClient) {
@@ -264,64 +365,116 @@ export default function App() {
       return;
     }
 
-    let currentStage: 'pnl' | 'ownership' | 'submitting' = 'pnl';
+    let currentStage: 'pnl' | 'kyc' | 'submitting' = target === 'kyc-only' ? 'kyc' : 'pnl';
     setIsRunning(true);
-    setFlowStep('pnl');
+    setFlowStep(currentStage);
 
     try {
-      const { pnlAttestation, ownershipAttestation } = await generatePairedBinanceProofs({
-        sdkRef: primusRef,
-        appId: appConfig.primusAppId,
-        pnlTemplateId: appConfig.pnlTemplateId,
-        ownershipTemplateId: appConfig.ownershipTemplateId,
-        userAddress: address,
-        algoMode,
-        onStep: (step, detail) => {
-          currentStage = step;
-          setFlowStep(step);
-          setFlowStatus(detail);
-        },
-      });
+      let contractCallArgs:
+        | {
+            functionName: 'verifyAndRegister';
+            args: [Hex, number, ReturnType<typeof toContractAttestation>, ReturnType<typeof toContractAttestation>];
+          }
+        | {
+            functionName: 'registerKycOnly';
+            args: [Hex, ReturnType<typeof toContractAttestation>];
+          };
+
+      let proof1TimestampMs: number;
+
+      if (target === 'kyc-only') {
+        const { kycAttestation, firstProofTimestampMs } = await generateV2KycOnlyProof({
+          sdkRef: primusRef,
+          appId: appConfig.primusAppId,
+          kycTemplateId: appConfig.kycBinanceTemplateId,
+          userAddress: address,
+          algoMode,
+          onFirstProofTimestamp: (ms) => setFirstProofMs(ms),
+          onStep: (detail) => {
+            currentStage = 'kyc';
+            setFlowStep('kyc');
+            setFlowStatus(detail);
+          },
+        });
+        proof1TimestampMs = firstProofTimestampMs;
+        contractCallArgs = {
+          functionName: 'registerKycOnly',
+          args: [EXCHANGE_BINANCE, toContractAttestation(kycAttestation)],
+        };
+      } else {
+        const claimedTier = targetToTier(target);
+        const tierLabel = TIER_META[claimedTier].label;
+        const thresholdVal = getThresholdForTarget(target);
+
+        const { thresholdAttestation, kycAttestation, firstProofTimestampMs } =
+          await generateV2TierAndKycProofs({
+            sdkRef: primusRef,
+            appId: appConfig.primusAppId,
+            pnlTemplateId: appConfig.pnlTemplateId,
+            kycTemplateId: appConfig.kycBinanceTemplateId,
+            userAddress: address,
+            algoMode,
+            tierLabel,
+            thresholdValue: thresholdVal,
+            onFirstProofTimestamp: (ms) => setFirstProofMs(ms),
+            onStep: (step, detail) => {
+              currentStage = step;
+              setFlowStep(step);
+              setFlowStatus(detail);
+            },
+          });
+
+        proof1TimestampMs = firstProofTimestampMs;
+        contractCallArgs = {
+          functionName: 'verifyAndRegister',
+          args: [
+            EXCHANGE_BINANCE,
+            claimedTier,
+            toContractAttestation(thresholdAttestation),
+            toContractAttestation(kycAttestation),
+          ],
+        };
+      }
 
       currentStage = 'submitting';
       setFlowStep('submitting');
-      setFlowStatus('3/3 Submitting: Pre-checking proofs on Sepolia...');
+      assertWithinTimeGuard(proof1TimestampMs);
 
-      const pnlArg = toContractAttestation(pnlAttestation);
-      const ownArg = toContractAttestation(ownershipAttestation);
-
+      setFlowStatus('Dry-running transaction on Sepolia before opening wallet...');
       await withTimeout(
         sepoliaClient.simulateContract({
           address: registryAddress,
-          abi: traderRegistryAbi,
-          functionName: 'verifyAndRegister',
-          args: [EXCHANGE_BINANCE, pnlArg, ownArg],
+          abi: traderRegistryV2Abi,
+          functionName: contractCallArgs.functionName,
+          args: contractCallArgs.args,
           account: address as Address,
         }),
         SIMULATE_TIMEOUT_MS,
-        '3/3 Submitting: Timed out checking transaction simulation on Sepolia RPC.'
+        'Dry run timed out on Sepolia RPC before opening your wallet.'
       );
 
-      setFlowStatus('3/3 Submitting: Confirm the verifyAndRegister transaction in your wallet...');
+      assertWithinTimeGuard(proof1TimestampMs);
+      setFlowStatus(`Confirm ${contractCallArgs.functionName} in your wallet...`);
+
       const txHash = await withTimeout(
         writeContractAsync({
           address: registryAddress,
-          abi: traderRegistryAbi,
-          functionName: 'verifyAndRegister',
-          args: [EXCHANGE_BINANCE, pnlArg, ownArg],
+          abi: traderRegistryV2Abi,
+          functionName: contractCallArgs.functionName,
+          args: contractCallArgs.args,
           chainId: SEPOLIA_CHAIN_ID,
         }),
         WALLET_SIGN_TIMEOUT_MS,
-        '3/3 Submitting: Timed out waiting for wallet transaction confirmation.'
+        'Timed out waiting for wallet transaction confirmation.'
       );
 
       setLastTxHash(txHash);
-      setFlowStatus('3/3 Submitting: Transaction sent. Waiting for Sepolia block confirmation...');
+      setFlowStatus('Transaction sent. Waiting for Sepolia block confirmation...');
 
       const receipt = await withTimeout(
         sepoliaClient.waitForTransactionReceipt({ hash: txHash }),
         RECEIPT_TIMEOUT_MS,
-        '3/3 Submitting: Timed out waiting for Sepolia confirmation. Check Etherscan for tx status.'
+        'Timed out waiting for Sepolia confirmation. Check Etherscan for tx status.'
       );
 
       if (receipt.status !== 'success') {
@@ -329,14 +482,23 @@ export default function App() {
       }
 
       setFlowStep('done');
-      setFlowStatus('Verification confirmed on Sepolia! Status and leaderboard updated.');
+      setFlowStatus('Verified on Sepolia! Status and leaderboard updated.');
       await Promise.all([loadMyStatus(), loadLeaderboard()]);
     } catch (err) {
       primusRef.current = null;
       setFailedStep(currentStage);
       setFlowStep('error');
       setFlowStatus('');
-      setFlowError(formatRegistryError(err));
+
+      if (currentStage === 'pnl' && target !== 'kyc-only' && isPrimusConditionNotMetError(err)) {
+        const nextTier = nextTargetDown(target);
+        setFallbackOffer(nextTier);
+        setFlowError(
+          `Your Binance monthly Spot PnL does not meet ${describeTarget(target)} (Primus returned 00104).`
+        );
+      } else {
+        setFlowError(formatRegistryV2Error(err));
+      }
     } finally {
       setIsRunning(false);
     }
@@ -347,11 +509,11 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <div className="brand-title-row">
-            <h1>Verified Trader Registry</h1>
+            <h1>Verified Trader Registry V2</h1>
             <span className="demo-pill">Sepolia Testnet Demo</span>
           </div>
           <p>
-            Prove monthly Binance Spot PnL tier privately with Primus zkTLS. Exact PnL is never stored on-chain.
+            Prove monthly Binance Spot PnL tier (via zero-disclosure thresholds) and Binance KYC privately with Primus zkTLS.
           </p>
         </div>
 
@@ -414,21 +576,87 @@ export default function App() {
         </div>
       )}
 
+      {demoThresholdsActive && (
+        <div className="alert alert-info">
+          <div>
+            <strong>Demo thresholds active:</strong> Bronze &gt;{' '}
+            <code>{thresholds.bronze}</code> ({formatThresholdPct(thresholds.bronze)}), Silver &gt;{' '}
+            <code>{thresholds.silver}</code> ({formatThresholdPct(thresholds.silver)}), Gold &gt;{' '}
+            <code>{thresholds.gold}</code> ({formatThresholdPct(thresholds.gold)}). Standard defaults are{' '}
+            <code>0</code>, <code>0.05</code>, <code>0.15</code>.
+          </div>
+        </div>
+      )}
+
       {!registryAddress && (
         <div className="alert alert-error">
-          Configuration error: <code>VITE_REGISTRY_ADDRESS</code> is missing or invalid.
+          Configuration error: <code>VITE_REGISTRY_ADDRESS_V2</code> is missing or invalid.
         </div>
       )}
 
       <div className="grid-two">
         <section className="card">
           <div className="card-header">
-            <h2>Verify Binance Performance</h2>
-            <span className="muted">Sepolia Testnet</span>
+            <h2>Verify Binance PnL &amp; KYC</h2>
+            <span className="muted">Sepolia V2</span>
           </div>
           <p className="muted" style={{ marginTop: 0 }}>
-            Runs both Primus proofs back to back (PnL + SHA-256 Account Ownership) and submits immediately before the 15-minute expiry window closes.
+            Choose a tier target. The PnL threshold proof runs <strong>first</strong> and the Binance KYC proof runs <strong>last</strong> so both stay inside the 10-minute pair window and 15-minute freshness limit.
           </p>
+
+          <div className="target-grid" role="radiogroup" aria-label="Target verification tier">
+            {(['gold', 'silver', 'bronze', 'kyc-only'] as const).map((choice) => {
+              const selected = selectedTarget === choice;
+              const sub =
+                choice === 'kyc-only'
+                  ? 'None · no badge'
+                  : `PnL > ${formatThresholdPct(getThresholdForTarget(choice))}`;
+              const title =
+                choice === 'kyc-only'
+                  ? 'KYC only'
+                  : choice.charAt(0).toUpperCase() + choice.slice(1);
+              return (
+                <button
+                  key={choice}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={isRunning}
+                  className={`target-btn ${selected ? 'selected' : ''}`}
+                  onClick={() => {
+                    setSelectedTarget(choice);
+                    setFallbackOffer(null);
+                    setFlowError('');
+                  }}
+                >
+                  <span className="target-title">{title}</span>
+                  <span className="target-sub">{sub}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {selectedTarget === 'kyc-only' &&
+            myRecord &&
+            !isMyRecordExpired &&
+            effectiveMyTier >= Tier.Bronze && (
+              <div className="note-box">
+                Submitting <strong>KYC only</strong> will replace your active{' '}
+                <strong>{TIER_META[effectiveMyTier].label}</strong> record with <strong>Tier.None</strong>.
+              </div>
+            )}
+
+          <label className="consent-box">
+            <input
+              type="checkbox"
+              checked={kycConsent}
+              disabled={isRunning}
+              onChange={(e) => setKycConsent(e.target.checked)}
+            />
+            <span>
+              This will publish your KYC level (for example INTERMEDIATE) and a hash of your Binance account ID on Sepolia
+            </span>
+          </label>
 
           <div className="form-row">
             <label htmlFor="algo-mode" className="muted">
@@ -448,24 +676,42 @@ export default function App() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!isConnected || wrongNetwork || isRunning || !registryAddress}
-              onClick={handleVerifyBinancePnL}
+              disabled={!isConnected || wrongNetwork || isRunning || !registryAddress || !kycConsent}
+              onClick={() => void handleStartVerification()}
             >
-              {isRunning ? 'Verification in Progress...' : 'Verify my Binance PnL'}
+              {isRunning
+                ? 'Verification in Progress...'
+                : selectedTarget === 'kyc-only'
+                  ? 'Verify KYC only'
+                  : `Verify ${selectedTarget.charAt(0).toUpperCase() + selectedTarget.slice(1)} + KYC`}
             </button>
           </div>
 
           <div className="steps" aria-label="Verification progress">
-            <div className={`step-pill ${getStepState(flowStep, failedStep, 'pnl')}`}>
-              1/3 PnL proof
+            <div
+              className={`step-pill ${
+                selectedTarget === 'kyc-only'
+                  ? 'done'
+                  : getStepState(flowStep, failedStep, 'pnl')
+              }`}
+            >
+              {selectedTarget === 'kyc-only'
+                ? '1/2 Skipped (KYC only)'
+                : `1/3 ${selectedTarget.charAt(0).toUpperCase() + selectedTarget.slice(1)} threshold`}
             </div>
-            <div className={`step-pill ${getStepState(flowStep, failedStep, 'ownership')}`}>
-              2/3 Ownership proof
+            <div className={`step-pill ${getStepState(flowStep, failedStep, 'kyc')}`}>
+              {selectedTarget === 'kyc-only' ? '1/2 Binance KYC proof' : '2/3 Binance KYC proof'}
             </div>
             <div className={`step-pill ${getStepState(flowStep, failedStep, 'submitting')}`}>
-              3/3 Submitting
+              {selectedTarget === 'kyc-only' ? '2/2 Submitting' : '3/3 Submitting'}
             </div>
           </div>
+
+          {firstProofMs !== null && (
+            <div className="note-box">
+              Elapsed since 1st proof: <strong>{formatElapsed(nowMs - firstProofMs)}</strong> (12m 00s safety stop; proofs expire on-chain at 15m).
+            </div>
+          )}
 
           {flowStatus && (
             <div className={flowStep === 'done' ? 'alert alert-success' : 'note-box'}>
@@ -485,7 +731,27 @@ export default function App() {
             </div>
           )}
 
-          {flowError && <div className="alert alert-error">{flowError}</div>}
+          {flowError && (
+            <div className="alert alert-error">
+              <div>{flowError}</div>
+              {fallbackOffer && (
+                <div style={{ marginTop: '0.65rem' }}>
+                  <button
+                    type="button"
+                    className="btn btn-warning btn-sm"
+                    onClick={() => {
+                      setSelectedTarget(fallbackOffer);
+                      setFallbackOffer(null);
+                      setFlowError('');
+                      setFlowStep('idle');
+                    }}
+                  >
+                    Try {describeTarget(fallbackOffer)} instead
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </section>
 
         <section className="card">
@@ -504,7 +770,9 @@ export default function App() {
           </div>
 
           {!isConnected ? (
-            <p className="muted">Connect your wallet to inspect your Sepolia tier, expiry countdown, and soulbound badge.</p>
+            <p className="muted">
+              Connect your wallet to inspect your Sepolia V2 tier, KYC level, expiry countdown, and badge.
+            </p>
           ) : statusError ? (
             <div className="alert alert-error">{statusError}</div>
           ) : !myRecord ? (
@@ -517,20 +785,20 @@ export default function App() {
                   </div>
                 </div>
                 <div className="stat-box">
+                  <div className="stat-label">KYC Level</div>
+                  <div className="stat-value">Not verified</div>
+                </div>
+                <div className="stat-box">
                   <div className="stat-label">Soulbound Badge</div>
                   <div className="stat-value">No Badge</div>
                 </div>
                 <div className="stat-box">
-                  <div className="stat-label">Expires On</div>
-                  <div className="stat-value">—</div>
-                </div>
-                <div className="stat-box">
-                  <div className="stat-label">Time Left</div>
+                  <div className="stat-label">Expiry / Countdown</div>
                   <div className="stat-value">—</div>
                 </div>
               </div>
               <div className="note-box">
-                No Sepolia verification recorded for <code>{shortAddress(address ?? '')}</code> yet.
+                No Sepolia V2 verification recorded for <code>{shortAddress(address ?? '')}</code> yet.
               </div>
             </>
           ) : (
@@ -545,12 +813,18 @@ export default function App() {
                   </div>
                 </div>
                 <div className="stat-box">
+                  <div className="stat-label">KYC Status &amp; Level</div>
+                  <div className="stat-value">
+                    {myRecord.kycPassed ? `Passed · ${myRecord.kycLevel}` : 'Not passed'}
+                  </div>
+                </div>
+                <div className="stat-box">
                   <div className="stat-label">Soulbound Badge</div>
                   <div className="stat-value">
                     {myBadgeBalance > 0n
                       ? effectiveMyTier >= Tier.Bronze
                         ? 'Owned (Active)'
-                        : 'Owned (Expired / None)'
+                        : 'Owned (Inactive / None)'
                       : 'No Badge (Bronze+ required)'}
                   </div>
                 </div>
@@ -558,21 +832,18 @@ export default function App() {
                   <div className="stat-label">Expires On</div>
                   <div className="stat-value">{formatDateTime(myRecord.expiresAtSec)}</div>
                 </div>
-                <div className="stat-box">
-                  <div className="stat-label">Countdown</div>
-                  <div className="stat-value">
-                    {formatCountdown(myRecord.expiresAtSec, nowSec)}
-                  </div>
-                </div>
               </div>
 
-              {effectiveMyTier === Tier.None && (
-                <div className="note-box">
-                  {isMyRecordExpired
-                    ? 'Your verification has expired and now counts as None. Re-verify to renew for another 30 days.'
-                    : 'Your PnL this month is not above 0%. Your Binance account hash is linked, and a soulbound badge will mint automatically if you renew at Bronze (> 0%) or higher.'}
-                </div>
-              )}
+              <div className="note-box">
+                Countdown: <strong>{formatCountdown(myRecord.expiresAtSec, nowSec)}</strong>
+                {effectiveMyTier === Tier.None && (
+                  <div style={{ marginTop: '0.35rem' }}>
+                    {isMyRecordExpired
+                      ? 'Your verification has expired and now counts as None. Re-verify to renew for another 30 days.'
+                      : 'Registered at Tier.None (KYC verified, no badge minted). Verify a Bronze or higher threshold proof anytime to mint your badge.'}
+                  </div>
+                )}
+              </div>
             </>
           )}
         </section>
@@ -581,15 +852,18 @@ export default function App() {
       <section className="card">
         <div className="card-header">
           <div>
-            <h2>Verified Traders Leaderboard (Sepolia)</h2>
+            <h2>Verified Traders Leaderboard (Sepolia V2)</h2>
             <div className="muted">
-              Indexed from <code>TraderVerified</code> events starting at block{' '}
-              <code>{appConfig.registryStartBlock.toString()}</code>
+              Indexed from <code>TraderVerifiedV2</code> events starting at block{' '}
+              <code>{appConfig.registryV2StartBlock.toString()}</code>
             </div>
           </div>
 
           <div className="wallet-controls">
-            <label className="muted" style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}>
+            <label
+              className="muted"
+              style={{ display: 'inline-flex', gap: '0.4rem', alignItems: 'center' }}
+            >
               <input
                 type="checkbox"
                 checked={hideExpired}
@@ -612,9 +886,7 @@ export default function App() {
 
         {visibleLeaderboard.length === 0 ? (
           <p className="muted">
-            {isLoadingBoard
-              ? 'Scanning Sepolia logs...'
-              : 'No matching trader verifications found yet.'}
+            {isLoadingBoard ? 'Scanning Sepolia logs...' : 'No V2 verifications found yet.'}
           </p>
         ) : (
           <div className="table-wrap">
@@ -623,6 +895,7 @@ export default function App() {
                 <tr>
                   <th>Wallet</th>
                   <th>Tier</th>
+                  <th>KYC Level</th>
                   <th>Exchange</th>
                   <th>Verified</th>
                   <th>Expires</th>
@@ -648,6 +921,7 @@ export default function App() {
                           {TIER_META[activeTier].label}
                         </span>
                       </td>
+                      <td>{entry.kycPassed ? entry.kycLevel : '—'}</td>
                       <td>{exchangeName(entry.exchangeId)}</td>
                       <td>{formatDateTime(entry.verifiedAtSec)}</td>
                       <td>
@@ -670,13 +944,15 @@ export default function App() {
           </div>
           <ol className="info-list">
             <li>
-              <strong>Zero API keys shared:</strong> Primus zkTLS proves your Binance monthly Spot PnL tier and a SHA-256 hash of your Binance user ID directly inside your browser extension.
+              <strong>Zero-disclosure PnL threshold:</strong> Your browser extension proves{' '}
+              <code>spotPnlRate &gt; threshold</code> for Gold, Silver, or Bronze with{' '}
+              <code>data: &quot;&#123;&#125;&quot;</code> — no PnL digits ever leave your machine.
             </li>
             <li>
-              <strong>One-flow submission:</strong> Both proofs are generated back to back and verified in one Sepolia transaction before the 15-minute proof freshness window closes.
+              <strong>Binance KYC proof:</strong> A second proof verifies your passing Binance KYC status and level alongside <code>SHA256(userId)</code> so one Binance account links to one wallet.
             </li>
             <li>
-              <strong>Private tier + soulbound badge:</strong> Exact PnL is never stored on-chain. Records expire after 30 days; Bronze (&gt; 0%), Silver (&ge; 5%), and Gold (&ge; 15%) mint a non-transferable ERC-721 badge.
+              <strong>Dry-run &amp; soulbound badge:</strong> A Sepolia simulation checks validity before your wallet opens. Records last up to 30 days; Bronze+ mints a non-transferable ERC-721 badge.
             </li>
           </ol>
         </section>
@@ -687,23 +963,23 @@ export default function App() {
           </div>
           <ul className="info-list">
             <li>
-              <strong>Proofs expire after 15 minutes:</strong> Both proofs must be generated in one flow and submitted immediately (max 10 minutes between PnL and ownership proofs).
+              <strong>Public KYC metadata:</strong> Your KYC level (for example <code>INTERMEDIATE</code>) is stored publicly on-chain next to your hashed Binance account ID.
             </li>
             <li>
-              <strong>Single-session Primus limit:</strong> PnL and ownership proofs cannot be cryptographically tied to the same Binance account on-chain across separate HTTPS requests.
+              <strong>Two-session limit:</strong> The PnL proof and KYC proof cannot be cryptographically tied to the same Binance account on-chain (both must fall within a 10-minute pair window).
             </li>
             <li>
-              <strong>Permanent wallet link:</strong> A lost wallet key keeps its Binance account hash linked forever (no admin or self-service unlink exists).
+              <strong>15-minute freshness window:</strong> Submission stops automatically if more than 12 minutes have elapsed since the 1st proof.
             </li>
             <li>
-              <strong>Sepolia testnet demo verifier:</strong> Uses a self-deployed Sepolia <code>PrimusZKTLS</code> verifier until Primus updates its official Sepolia contract with the production signer.
+              <strong>Snapshot &amp; lost-key permanence:</strong> PnL reflects this month&apos;s spot PnL rate as a snapshot at proof time (valid up to 30 days). Lost wallet keys keep their Binance account hash linked forever.
             </li>
           </ul>
         </section>
       </div>
 
       <footer className="footer-meta">
-        Sepolia Testnet Demo &middot; Registry:{' '}
+        Sepolia Testnet Demo &middot; TraderRegistryV2:{' '}
         {registryAddress ? (
           <a
             href={`${SEPOLIA_EXPLORER_BASE}/address/${registryAddress}`}
@@ -714,6 +990,12 @@ export default function App() {
           </a>
         ) : (
           <span>unconfigured</span>
+        )}
+        {import.meta.env.DEV && (
+          <>
+            {' '}
+            &middot; <a href="/?spike=1">Dev Spike Page</a>
+          </>
         )}
       </footer>
     </div>

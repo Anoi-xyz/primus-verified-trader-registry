@@ -188,3 +188,16 @@ Every documentation gap, broken link, SDK/contract inconsistency, or confusing s
 
 3. **Vercel deployment layout across `frontend/` and `api/`**
    - **What happened:** Keeping `PRIMUS_APP_SECRET` out of the browser requires `api/primus-sign.ts` and its own dependencies (`api/package.json` with `uuid` override `11.1.0`) alongside `frontend/`, so root `vercel.json` installs both workspaces and builds `frontend/dist`.
+
+---
+
+## 8. Phase 4A Threshold & KYC Spike Findings
+
+1. **`>` threshold proof for a FALSE condition returns error `00104` `"Verification requirements not met"` and no proof**
+   - **What happened:** Running `op: ">"` with threshold `"0"` returned `ZkAttestationError` code `00104` (`"Verification requirements not met."`) and no proof. Because no proof is returned when the condition is FALSE, `TraderRegistry` cannot store a `Tier.None` verification record from a failed `>` threshold check alone.
+
+2. **A TRUE `>` threshold proof has `data` `"{}"` and `reveal_id` `null`, so it reveals nothing**
+   - **What happened:** Threshold `"-0.05"` produced a proof (TRUE) for a PnL of about `-0.0118`, which a text comparison would have rejected, so the comparison appears numeric. The returned attestation had `reponseResolve[0].keyName = ""`, `data = "{}"`, and `attConditions = '[{"op":">","field":"$.data.cumulativeCurrMonth.spotPnlRate","value":"-0.05","reveal_id":null}]'`.
+
+3. **Binance KYC (`9859330b-b94f-47a4-8f13-0ca56dabe273`) hashes `userId` to the same Account Ownership hash, so KYC can serve as the ownership proof**
+   - **What happened:** Using separate conditions `[{"field":"userId","op":"SHA256"},{"field":"kycStatus","op":"REVEAL_STRING"},{"field":"passKycLevel","op":"REVEAL_STRING"}]` revealed `kycStatus: "1"` and `passKycLevel: "INTERMEDIATE"` in plain text while producing the exact same `SHA256($.data.userId)` hash (`9e2d061607680d55e0563cacecf5233e1a260c43d24bd9d6088e942a599ad34f`) as `contracts/test/fixtures/ownership-attestation.json`. This lets V2 replace the separate ownership proof with the Binance KYC proof.

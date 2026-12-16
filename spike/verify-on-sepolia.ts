@@ -164,9 +164,23 @@ async function main(): Promise<void> {
     process.loadEnvFile(rootEnvPath);
   }
 
-  const inputPath = process.argv[2]
-    ? path.resolve(process.cwd(), process.argv[2])
-    : path.join(__dirname, 'pnl-attestation.json');
+  const fixturesDir = path.join(repoRoot, 'contracts', 'test', 'fixtures');
+  const rawArg = process.argv[2];
+  let inputPath: string;
+  if (rawArg) {
+    const candidates = [
+      path.resolve(process.cwd(), rawArg),
+      path.resolve(repoRoot, rawArg),
+      path.join(fixturesDir, rawArg),
+    ];
+    inputPath = candidates.find((p) => fs.existsSync(p)) ?? candidates[1];
+  } else {
+    const defaultCandidates = [
+      path.join(fixturesDir, 'pnl-attestation.json'),
+      path.join(__dirname, 'pnl-attestation.json'),
+    ];
+    inputPath = defaultCandidates.find((p) => fs.existsSync(p)) ?? defaultCandidates[0];
+  }
 
   if (!fs.existsSync(inputPath)) {
     console.error(`Attestation file not found: ${inputPath}`);

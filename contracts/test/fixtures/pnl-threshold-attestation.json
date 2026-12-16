@@ -1,0 +1,29 @@
+{
+  "recipient": "0x1529CFA271435e91C0043550D60Cc7b9Ea578F2c",
+  "request": {
+    "url": "https://www.binance.com/bapi/composite/v1/private/bigdata/finance/spot-statistics",
+    "header": "",
+    "method": "POST",
+    "body": "{\"recentDays\":7}"
+  },
+  "reponseResolve": [
+    {
+      "keyName": "",
+      "parseType": "",
+      "parsePath": "$.data.cumulativeCurrMonth.spotPnlRate"
+    }
+  ],
+  "data": "{}",
+  "attConditions": "[{\"op\":\">\",\"field\":\"$.data.cumulativeCurrMonth.spotPnlRate\",\"value\":\"-0.01\",\"reveal_id\":null}]",
+  "timestamp": 1797283894844,
+  "additionParams": "{\"algorithmType\":\"proxytls\"}",
+  "attestors": [
+    {
+      "attestorAddr": "0x5ed3176045f68617b0958a61ac1868875c98c14d",
+      "url": "https://primuslabs.xyz"
+    }
+  ],
+  "signatures": [
+    "0x6abc7670cfd5c30c826a82ea8669037b45ac79e6535f484218ec1a19030d00da50520893cc60860e72634b7856c1358c2351f6c627de9ad40a08dfd849adc0d81c"
+  ]
+}

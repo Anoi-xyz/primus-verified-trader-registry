@@ -78,10 +78,14 @@ function getAllowedTemplates(): Set<string> {
   const ownershipTemplate = (
     process.env.PRIMUS_TEMPLATE_OWNERSHIP || process.env.VITE_TEMPLATE_OWNERSHIP
   )?.trim();
+  const kycTemplate = (
+    process.env.PRIMUS_TEMPLATE_KYC_BINANCE || process.env.VITE_TEMPLATE_KYC_BINANCE
+  )?.trim();
 
   const allowed = new Set<string>();
   if (pnlTemplate) allowed.add(pnlTemplate);
   if (ownershipTemplate) allowed.add(ownershipTemplate);
+  if (kycTemplate) allowed.add(kycTemplate);
   return allowed;
 }
 

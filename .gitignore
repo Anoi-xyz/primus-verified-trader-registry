@@ -23,6 +23,7 @@ api/dist/
 .vercel/
 
 # Spike artifacts (real proofs contain user/account data)
+spike/local/
 spike/pnl-attestation.json
 spike/*.json
 !spike/package.json

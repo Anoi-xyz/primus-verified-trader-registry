@@ -94,17 +94,60 @@ function spikeDevPlugin(): Plugin {
         }
         try {
           const raw = await readRawBody(req, 512_000);
-          const parsed = JSON.parse(raw) as { kind?: string; attestation?: unknown };
-          const kind = parsed.kind === 'ownership' ? 'ownership' : 'pnl';
+          const parsed = JSON.parse(raw) as {
+            kind?: string;
+            fileName?: string;
+            attestation?: unknown;
+          };
           const payload = parsed.attestation !== undefined ? parsed.attestation : parsed;
-          const fileName =
-            kind === 'ownership' ? 'ownership-attestation.json' : 'pnl-attestation.json';
-          const outPath = path.join(repoRoot, 'spike', fileName);
+
+          let relTarget: string;
+          if (parsed.kind === 'kyc-raw') {
+            relTarget = 'spike/local/kyc-binance-raw-attestation.json';
+          } else if (parsed.kind === 'kyc-hashed') {
+            const attDataRaw =
+              payload && typeof payload === 'object' && 'data' in payload
+                ? (payload as { data?: unknown }).data
+                : null;
+            if (typeof attDataRaw !== 'string') {
+              throw new Error('Refusing fixture save: missing attestation data string.');
+            }
+            const parsedData = JSON.parse(attDataRaw) as Record<string, unknown>;
+            const keys = Object.keys(parsedData);
+            const hasHashedUserId = keys.some(
+              (k) =>
+                (k.startsWith('SHA256(') || k.startsWith('SHA256_EX(')) &&
+                k.toLowerCase().includes('userid') &&
+                typeof parsedData[k] === 'string' &&
+                /^[0-9a-fA-F]{64}$/.test(parsedData[k] as string)
+            );
+            const hasRawUserId = keys.some(
+              (k) => !k.startsWith('SHA256') && k.toLowerCase().includes('userid')
+            );
+            if (!hasHashedUserId || hasRawUserId) {
+              throw new Error(
+                `Refusing to save KYC proof under contracts/test/fixtures/: userId must be SHA256-hashed (got keys: ${keys.join(', ')}).`
+              );
+            }
+            relTarget = 'contracts/test/fixtures/kyc-binance-attestation.json';
+          } else if (parsed.kind === 'pnl-threshold') {
+            const safeName =
+              parsed.fileName === 'pnl-threshold-zero-attestation.json'
+                ? 'pnl-threshold-zero-attestation.json'
+                : 'pnl-threshold-attestation.json';
+            relTarget = `contracts/test/fixtures/${safeName}`;
+          } else if (parsed.kind === 'ownership') {
+            relTarget = 'contracts/test/fixtures/ownership-attestation.json';
+          } else {
+            relTarget = 'contracts/test/fixtures/pnl-attestation.json';
+          }
+
+          const outPath = path.join(repoRoot, relTarget);
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           fs.writeFileSync(outPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ saved: `spike/${fileName}` }));
+          res.end(JSON.stringify({ saved: relTarget }));
         } catch (err) {
           res.statusCode = 400;
           res.setHeader('Content-Type', 'application/json');
