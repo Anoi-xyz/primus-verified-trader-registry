@@ -66,6 +66,7 @@ The contract owner has five administrative powers (and cannot revoke/burn alread
    ```powershell
    npm --prefix frontend run dev
    ```
+   The frontend serves the editorial landing page at `/` (or `#/`) and lazy-loads the Sepolia verification app at `#/app` (while keeping the dev-only spike page at `/?spike=1`), so the landing bundle includes no wallet, `wagmi`, or `viem` code and never initiates a wallet connection.
 4. **Run tests & builds:**
    ```powershell
    npm --prefix contracts run compile

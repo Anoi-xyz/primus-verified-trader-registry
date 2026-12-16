@@ -511,6 +511,9 @@ export default function App() {
           <div className="brand-title-row">
             <h1>Verified Trader Registry V2</h1>
             <span className="demo-pill">Sepolia Testnet Demo</span>
+            <a href="#/" style={{ fontSize: '0.85rem' }}>
+              Home
+            </a>
           </div>
           <p>
             Prove monthly Binance Spot PnL tier (via zero-disclosure thresholds) and Binance KYC privately with Primus zkTLS.

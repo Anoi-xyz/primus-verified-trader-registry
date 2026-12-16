@@ -34,3 +34,6 @@ spike/*.json
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+# Reference mockups
+reference/

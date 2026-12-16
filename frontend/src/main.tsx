@@ -1,15 +1,40 @@
-import { StrictMode, type ComponentType } from 'react';
+import { lazy, StrictMode, Suspense, useEffect, useState, type ComponentType } from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { WagmiProvider } from 'wagmi';
-import { wagmiConfig } from './wagmi';
-import './styles.css';
-import App from './App';
+import LandingPage from './pages/LandingPage';
 
-const queryClient = new QueryClient();
+const LazyAppShell = lazy(() => import('./AppShell'));
+
+function isAppRoute(hash: string): boolean {
+  return hash === '#/app' || hash.startsWith('#/app/') || hash.startsWith('#/app?');
+}
+
+function RootRouter() {
+  const [hash, setHash] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.hash : ''
+  );
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setHash(window.location.hash);
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  if (isAppRoute(hash)) {
+    return (
+      <Suspense fallback={null}>
+        <LazyAppShell />
+      </Suspense>
+    );
+  }
+
+  return <LandingPage />;
+}
 
 async function renderApp() {
-  let RootComponent: ComponentType = App;
+  let RootComponent: ComponentType = RootRouter;
 
   // Guarded by import.meta.env.DEV so Vite drops SpikePage from production builds completely.
   if (
@@ -17,17 +42,13 @@ async function renderApp() {
     typeof window !== 'undefined' &&
     (window.location.search.includes('spike') || window.location.pathname === '/spike')
   ) {
-    const spikeModule = await import('./SpikePage');
+    const spikeModule = await import('./SpikeShell');
     RootComponent = spikeModule.default;
   }
 
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <WagmiProvider config={wagmiConfig} reconnectOnMount={false}>
-        <QueryClientProvider client={queryClient}>
-          <RootComponent />
-        </QueryClientProvider>
-      </WagmiProvider>
+      <RootComponent />
     </StrictMode>
   );
 }
