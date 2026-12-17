@@ -476,6 +476,7 @@ export function useOwlEyeTracking(
         if (!container || !irises[0] || !irises[1]) return;
 
         const rect = container.getBoundingClientRect();
+        if (!rect.width) return;
         const maxTravel = rect.width * 0.0306;
         const pos = states[idx] ?? (states[idx] = [[0, 0], [0, 0]]);
 

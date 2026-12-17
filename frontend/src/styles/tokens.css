@@ -1,0 +1,71 @@
+/* Shared design tokens scoped to .lp (landing) and .app (application) */
+.lp,
+.app {
+  --font-sans: Manrope, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
+
+  --bg: #fdfcfb;
+  --ink: #1b0f0a;
+  --mute: #8a6f62;
+  --o: #ff4d00;
+  --line: rgba(60, 30, 15, 0.13);
+  --card: #fff;
+  --soft: #fff3ec;
+  --glow: rgba(255, 120, 60, 0.2);
+  --dots: rgba(120, 60, 30, 0.16);
+  --ok: #1f9d55;
+  --warn: #fff7e0;
+  --warnl: #e7c36a;
+  --err-bg: rgba(255, 77, 0, 0.08);
+  --err-border: rgba(255, 77, 0, 0.35);
+  --err-ink: #b92b00;
+  --intro: #2b1a12;
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .lp:not([data-theme="light"]),
+  :root:not([data-theme="light"]) .app:not([data-theme="light"]) {
+    --bg: #140c08;
+    --ink: #f8ede6;
+    --mute: #b39a8d;
+    --o: #ff6a2b;
+    --line: rgba(255, 255, 255, 0.14);
+    --card: #1d120d;
+    --soft: #2a1710;
+    --glow: rgba(255, 90, 30, 0.22);
+    --dots: rgba(255, 255, 255, 0.12);
+    --ok: #4ade80;
+    --warn: #2b2110;
+    --warnl: #7a5f1c;
+    --err-bg: rgba(255, 106, 43, 0.14);
+    --err-border: rgba(255, 106, 43, 0.42);
+    --err-ink: #ffb499;
+
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] .lp,
+:root[data-theme="dark"] .app,
+.lp[data-theme="dark"],
+.app[data-theme="dark"] {
+  --bg: #140c08;
+  --ink: #f8ede6;
+  --mute: #b39a8d;
+  --o: #ff6a2b;
+  --line: rgba(255, 255, 255, 0.14);
+  --card: #1d120d;
+  --soft: #2a1710;
+  --glow: rgba(255, 90, 30, 0.22);
+  --dots: rgba(255, 255, 255, 0.12);
+  --ok: #4ade80;
+  --warn: #2b2110;
+  --warnl: #7a5f1c;
+  --err-bg: rgba(255, 106, 43, 0.14);
+  --err-border: rgba(255, 106, 43, 0.42);
+  --err-ink: #ffb499;
+
+  color-scheme: dark;
+}

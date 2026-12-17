@@ -11,6 +11,7 @@ import {
   useRevealObserver,
   useScrollParallaxAndHighlight,
 } from '../hooks/useLandingMotion';
+import '../styles/tokens.css';
 import '../styles/landing.css';
 
 const GITHUB_URL = 'https://github.com/Anoi-xyz/primus-verified-trader-registry';
